@@ -11,6 +11,9 @@ import tempfile
 import time
 
 
+VERSION = "0.2.0"
+
+
 def run(cmd: list[str], timeout: int = 10) -> str:
     try:
         return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
@@ -179,7 +182,32 @@ def recommend_macos(hw: dict) -> str:
 
 
 def main() -> int:
-    as_json = "--json" in sys.argv[1:]
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(
+            "maccheck — One-command health & buyability check for refurbished Macs\n\n"
+            "Usage:\n"
+            "  maccheck            Run full terminal check\n"
+            "  maccheck --json     Output machine-readable JSON\n"
+            "  maccheck --save     Save report to maccheck-report.txt (or .json with --json)\n"
+            "  maccheck --no-color Disable ANSI colors\n"
+            "  maccheck --version  Show version\n"
+        )
+        return 0
+    if "--version" in args:
+        print(f"maccheck {VERSION}")
+        return 0
+
+    as_json = "--json" in args
+    save_report = "--save" in args
+    use_color = sys.stdout.isatty() and "--no-color" not in args and not as_json
+
+    G = "\033[92m" if use_color else ""
+    Y = "\033[93m" if use_color else ""
+    R = "\033[91m" if use_color else ""
+    B = "\033[1m" if use_color else ""
+    RST = "\033[0m" if use_color else ""
+
     hw = check_hardware()
     mdm = check_mdm()
     bat = check_battery()
@@ -214,7 +242,8 @@ def main() -> int:
     verdict = "BUY" if score >= 80 and not warnings else "CAUTION / INSPECT"
 
     if as_json:
-        print(json.dumps({
+        payload = json.dumps({
+            "version": VERSION,
             "hardware": hw,
             "mdm": mdm,
             "battery": bat,
@@ -228,25 +257,39 @@ def main() -> int:
             "score": score,
             "verdict": verdict,
             "warnings": warnings,
-        }, indent=2))
+        }, indent=2)
+        print(payload)
+        if save_report:
+            with open("maccheck-report.json", "w") as f:
+                f.write(payload + "\n")
+            print("Saved to maccheck-report.json", file=sys.stderr)
         return 0
 
-    print("\n=== maccheck Report ===")
-    print(f"Model:           {hw.get('model')} ({hw.get('identifier')})")
-    print(f"Chip / RAM:      {hw.get('chip')} / {hw.get('ram')}")
-    print(f"Activation Lock: {hw.get('activation_lock')}")
-    print(f"MDM Status:      {mdm}")
-    print(f"Battery:         {bat.get('health_pct')}% ({bat.get('cycles')} cycles, {bat.get('condition')}) -> {bat_life}")
-    print(f"Disk SMART:      {disk.get('smart')} (Write: {disk.get('write_mb_s')} MB/s, Read: {disk.get('read_mb_s')} MB/s)")
-    print(f"Peripherals:     Displays: {periph.get('displays')} | Bluetooth: {periph.get('bluetooth')} | Audio: {periph.get('audio_devices')}")
-    print(f"Security:        SIP: {sec.get('sip')} | FileVault: {sec.get('filevault')} | Gatekeeper: {sec.get('gatekeeper')}")
-    print(f"Charger / Load:  Charger: {bat.get('charger_watts') or 'Not plugged in'} | Swap Used: {sys_load.get('swap_used')} | Thermal: {sys_load.get('thermal')}")
-    print(f"CPU Quick Bench: {cpu_s}s")
-    print(f"Recommended OS:  {rec_os}")
-    print(f"Score:           {score}/100  [{verdict}]")
+    v_col = G if verdict == "BUY" else Y
+    lines = [
+        f"\n{B}=== maccheck v{VERSION} Report ==={RST}",
+        f"Model:           {hw.get('model')} ({hw.get('identifier')})",
+        f"Chip / RAM:      {hw.get('chip')} / {hw.get('ram')}",
+        f"Activation Lock: {hw.get('activation_lock')}",
+        f"MDM Status:      {mdm}",
+        f"Battery:         {bat.get('health_pct')}% ({bat.get('cycles')} cycles, {bat.get('condition')}) -> {bat_life}",
+        f"Disk SMART:      {disk.get('smart')} (Write: {disk.get('write_mb_s')} MB/s, Read: {disk.get('read_mb_s')} MB/s)",
+        f"Peripherals:     Displays: {periph.get('displays')} | Bluetooth: {periph.get('bluetooth')} | Audio: {periph.get('audio_devices')}",
+        f"Security:        SIP: {sec.get('sip')} | FileVault: {sec.get('filevault')} | Gatekeeper: {sec.get('gatekeeper')}",
+        f"Charger / Load:  Charger: {bat.get('charger_watts') or 'Not plugged in'} | Swap Used: {sys_load.get('swap_used')} | Thermal: {sys_load.get('thermal')}",
+        f"CPU Quick Bench: {cpu_s}s",
+        f"Recommended OS:  {rec_os}",
+        f"Score:           {B}{score}/100{RST}  [{v_col}{verdict}{RST}]",
+    ]
     if warnings:
-        print("Warnings:        " + "; ".join(warnings))
-    print()
+        lines.append(f"{R}Warnings:        " + "; ".join(warnings) + RST)
+    report = "\n".join(lines) + "\n"
+    print(report)
+    if save_report:
+        clean = re.sub(r"\033\[[0-9;]*m", "", report)
+        with open("maccheck-report.txt", "w") as f:
+            f.write(clean)
+        print("Saved to maccheck-report.txt")
     return 0
 
 
