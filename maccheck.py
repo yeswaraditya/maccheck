@@ -229,22 +229,79 @@ def recommend_macos(hw: dict) -> str:
     return "macOS 14 (Sonoma) / 15 (Sequoia)"
 
 
+def self_update() -> int:
+    print("Checking for updates via Homebrew...")
+    if not shutil.which("brew"):
+        print("Homebrew not found. If you installed via git, run: git pull")
+        return 1
+    res = subprocess.run(["brew", "update"], check=False)
+    if res.returncode != 0:
+        print("Failed to run 'brew update'.")
+        return res.returncode
+    res = subprocess.run(["brew", "upgrade", "yeswaraditya/maccheck/maccheck"], check=False)
+    if res.returncode == 0:
+        print("maccheck is up to date.")
+    return res.returncode
+
+
+def print_manual() -> None:
+    print(
+        "maccheck — User Manual\n"
+        "======================\n\n"
+        "1. QUICK START\n"
+        "  maccheck                  Run the full hardware, battery, disk & security check\n"
+        "  maccheck --save           Save the report to maccheck-report.txt\n"
+        "  maccheck --update         Update maccheck to the latest version (one command)\n\n"
+        "2. ALL COMMANDS & FLAGS\n"
+        "  --json                    Output machine-readable JSON (pair with --save for .json)\n"
+        "  --stress                  Run a 10-second multi-core CPU thermal/throttling test\n"
+        "  --watch                   Live 2-second monitor for battery, swap & thermal status\n"
+        "  --compare <file.json>     Compare this Mac against a saved maccheck --json report\n"
+        "  --price <asking>          Suggest a fair offer based on battery health\n"
+        "  --no-color                Disable ANSI colors in terminal output\n"
+        "  --manual (or manual)      Show this user manual\n"
+        "  --update (or update)      Upgrade maccheck via Homebrew\n"
+        "  --version                 Show installed version\n"
+        "  --help (or -h)            Show short usage summary\n\n"
+        "3. HOW THE 0-100 SCORE WORKS\n"
+        "  Starts at 100 and deducts points for red flags:\n"
+        "    - Activation Lock ON:   -30 pts\n"
+        "    - MDM Enrolled:         -30 pts\n"
+        "    - Disk SMART Failing:   -20 pts\n"
+        "    - Battery < 80% Health: -15 pts\n"
+        "    - No Display Detected:  -10 pts\n"
+        "  Verdict: BUY if score >= 80 with no warnings; otherwise CAUTION / INSPECT.\n\n"
+        "4. TIPS FOR BUYING A USED MAC\n"
+        "  - Always check Activation Lock and MDM Status first (avoid locked Macs).\n"
+        "  - Run 'maccheck --stress' to catch overheating or clogged fans.\n"
+        "  - Use 'maccheck --price 650' to estimate a fair offer if the battery is worn.\n"
+    )
+
+
 def main() -> int:
     args = sys.argv[1:]
     if "-h" in args or "--help" in args:
         print(
             "maccheck — One-command health & buyability check for refurbished Macs\n\n"
             "Usage:\n"
-            "  maccheck            Run full terminal check\n"
-            "  maccheck --json     Output machine-readable JSON\n"
-            "  maccheck --save     Save report to maccheck-report.txt (or .json with --json)\n"
-            "  maccheck --stress   Run a 10s multi-core thermal/throttling test\n"
-            "  maccheck --watch    Live terminal monitor (swap, thermal, battery)\n"
-            "  maccheck --compare <file.json>  Compare against a saved JSON report\n"
-            "  maccheck --no-color Disable ANSI colors\n"
-            "  maccheck --version  Show version\n"
+            "  maccheck                  Run full terminal check\n"
+            "  maccheck --manual         Show full user manual & scoring guide\n"
+            "  maccheck --update         Update maccheck to the latest version\n"
+            "  maccheck --json           Output machine-readable JSON\n"
+            "  maccheck --save           Save report to maccheck-report.txt (or .json with --json)\n"
+            "  maccheck --stress         Run a 10s multi-core thermal/throttling test\n"
+            "  maccheck --watch          Live terminal monitor (swap, thermal, battery)\n"
+            "  maccheck --compare <file> Compare against a saved JSON report\n"
+            "  maccheck --price <amount> Suggest a fair offer based on battery health\n"
+            "  maccheck --no-color       Disable ANSI colors\n"
+            "  maccheck --version        Show version\n"
         )
         return 0
+    if "--manual" in args or "manual" in args:
+        print_manual()
+        return 0
+    if "--update" in args or "update" in args:
+        return self_update()
     if "--version" in args:
         print(f"maccheck {VERSION}")
         return 0
@@ -371,6 +428,7 @@ def main() -> int:
     lines.append(f"Score:           {B}{score}/100{RST}  [{v_col}{verdict}{RST}]")
     if warnings:
         lines.append(f"{R}Warnings:        " + "; ".join(warnings) + RST)
+    lines.append("Tip:             Run 'maccheck --manual' for commands & scoring guide, or 'maccheck --update' to upgrade.")
     report = "\n".join(lines) + "\n"
     print(report)
     if save_report:
