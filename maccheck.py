@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 def run(cmd: list[str], timeout: int = 10) -> str:
@@ -116,12 +116,20 @@ def check_disk() -> dict:
         if os.path.exists(path):
             os.remove(path)
 
-    return {"smart": smart, "write_mb_s": write_mb_s, "read_mb_s": read_mb_s}
+    return {"smart": smart, "write_mb_s": write_mb_s, "read_mb_s": read_mb_s, "nvme_wear": check_nvme_wear()}
+
+
+def check_nvme_wear() -> str:
+    out = run(["smartctl", "-a", "/dev/disk0"])
+    if not out:
+        return "N/A (install smartmontools for TBW)"
+    m = re.search(r"Percentage Used:\s*(\d+%)", out)
+    return f"{m.group(1)} used" if m else "Available"
 
 
 def check_peripherals() -> dict:
-    out = run(["system_profiler", "SPDisplaysDataType", "SPBluetoothDataType", "SPAudioDataType", "-json"], timeout=15)
-    periph = {"displays": 0, "bluetooth": False, "audio_devices": 0}
+    out = run(["system_profiler", "SPDisplaysDataType", "SPBluetoothDataType", "SPAudioDataType", "SPThunderboltDataType", "SPCameraDataType", "-json"], timeout=15)
+    periph = {"displays": 0, "bluetooth": False, "audio_devices": 0, "thunderbolt_ports": 0, "cameras": 0, "wifi": "Unknown"}
     try:
         data = json.loads(out)
         displays = data.get("SPDisplaysDataType", [])
@@ -132,8 +140,17 @@ def check_peripherals() -> dict:
         audio = data.get("SPAudioDataType", [])
         for item in audio:
             periph["audio_devices"] += len(item.get("_items", []))
+        tb = data.get("SPThunderboltDataType", [])
+        periph["thunderbolt_ports"] = len(tb)
+        cams = data.get("SPCameraDataType", [])
+        periph["cameras"] = len(cams)
     except Exception:
         pass
+    wifi_out = run(["networksetup", "-getairportpower", "en0"])
+    if "On" in wifi_out:
+        periph["wifi"] = "On"
+    elif "Off" in wifi_out:
+        periph["wifi"] = "Off"
     return periph
 
 
@@ -143,6 +160,37 @@ def check_cpu_quick() -> float:
     for _ in range(2500):
         hashlib.sha256(data).digest()
     return round(time.perf_counter() - t0, 2)
+
+
+def _stress_worker(end_t: float) -> None:
+    data = b"maccheck-stress" * 512
+    while time.perf_counter() < end_t:
+        hashlib.sha256(data).digest()
+
+
+def run_stress_test(seconds: int = 10) -> dict:
+    import multiprocessing
+    stop_at = time.perf_counter() + seconds
+    workers = min(os.cpu_count() or 4, 16)
+    procs = [multiprocessing.Process(target=_stress_worker, args=(stop_at,)) for _ in range(workers)]
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=seconds + 5)
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=2)
+
+    failed = [p.exitcode for p in procs if p.exitcode not in (0, None)]
+    load = check_swap_and_thermal()
+    return {
+        "duration_s": seconds,
+        "thermal_after": load.get("thermal"),
+        "status": "ok" if not failed else f"worker_error({failed[0]})",
+    }
 
 
 def check_security_integrity() -> dict:
@@ -190,6 +238,9 @@ def main() -> int:
             "  maccheck            Run full terminal check\n"
             "  maccheck --json     Output machine-readable JSON\n"
             "  maccheck --save     Save report to maccheck-report.txt (or .json with --json)\n"
+            "  maccheck --stress   Run a 10s multi-core thermal/throttling test\n"
+            "  maccheck --watch    Live terminal monitor (swap, thermal, battery)\n"
+            "  maccheck --compare <file.json>  Compare against a saved JSON report\n"
             "  maccheck --no-color Disable ANSI colors\n"
             "  maccheck --version  Show version\n"
         )
@@ -197,9 +248,21 @@ def main() -> int:
     if "--version" in args:
         print(f"maccheck {VERSION}")
         return 0
+    if "--watch" in args:
+        print("maccheck --watch (press Ctrl+C to stop)")
+        try:
+            while True:
+                bat = check_battery()
+                load = check_swap_and_thermal()
+                ts = time.strftime("%H:%M:%S")
+                print(f"[{ts}] Battery: {bat.get('health_pct')}% | Swap: {load.get('swap_used')} | Thermal: {load.get('thermal')}", flush=True)
+                time.sleep(2)
+        except KeyboardInterrupt:
+            return 0
 
     as_json = "--json" in args
     save_report = "--save" in args
+    do_stress = "--stress" in args
     use_color = sys.stdout.isatty() and "--no-color" not in args and not as_json
 
     G = "\033[92m" if use_color else ""
@@ -218,6 +281,7 @@ def main() -> int:
     bat_life = estimate_battery_lifespan(bat)
     rec_os = recommend_macos(hw)
     sys_load = check_swap_and_thermal()
+    stress_res = run_stress_test(10) if do_stress else None
 
     score = 100
     warnings = []
@@ -254,6 +318,7 @@ def main() -> int:
             "battery_lifespan": bat_life,
             "recommended_macos": rec_os,
             "swap_and_thermal": sys_load,
+            "stress_test": stress_res,
             "score": score,
             "verdict": verdict,
             "warnings": warnings,
@@ -274,13 +339,36 @@ def main() -> int:
         f"MDM Status:      {mdm}",
         f"Battery:         {bat.get('health_pct')}% ({bat.get('cycles')} cycles, {bat.get('condition')}) -> {bat_life}",
         f"Disk SMART:      {disk.get('smart')} (Write: {disk.get('write_mb_s')} MB/s, Read: {disk.get('read_mb_s')} MB/s)",
-        f"Peripherals:     Displays: {periph.get('displays')} | Bluetooth: {periph.get('bluetooth')} | Audio: {periph.get('audio_devices')}",
+        f"Peripherals:     Displays: {periph.get('displays')} | Bluetooth: {periph.get('bluetooth')} | Audio: {periph.get('audio_devices')} | Cam: {periph.get('cameras')} | Wi-Fi: {periph.get('wifi')} | TB: {periph.get('thunderbolt_ports')}",
         f"Security:        SIP: {sec.get('sip')} | FileVault: {sec.get('filevault')} | Gatekeeper: {sec.get('gatekeeper')}",
         f"Charger / Load:  Charger: {bat.get('charger_watts') or 'Not plugged in'} | Swap Used: {sys_load.get('swap_used')} | Thermal: {sys_load.get('thermal')}",
         f"CPU Quick Bench: {cpu_s}s",
         f"Recommended OS:  {rec_os}",
-        f"Score:           {B}{score}/100{RST}  [{v_col}{verdict}{RST}]",
     ]
+    if stress_res:
+        lines.append(f"Stress Test:     {stress_res.get('duration_s')}s -> Thermal: {stress_res.get('thermal_after')}")
+    if "--compare" in args:
+        idx = args.index("--compare")
+        if idx + 1 < len(args):
+            try:
+                with open(args[idx + 1]) as cf:
+                    other = json.load(cf)
+                diff = score - int(other.get("score", 0))
+                sign = "+" if diff >= 0 else ""
+                lines.append(f"Compare:         This Mac ({score}/100) vs {other.get('hardware', {}).get('model', 'Baseline')} ({other.get('score')}/100) -> {sign}{diff} pts")
+            except Exception as exc:
+                lines.append(f"Compare:         Failed to read {args[idx + 1]} ({exc})")
+    if "--price" in args:
+        idx = args.index("--price")
+        if idx + 1 < len(args):
+            try:
+                asking = float(args[idx + 1])
+                deduct = 150 if (bat.get("health_pct") is not None and bat.get("health_pct") < 80) else 0
+                fair = max(0, round(asking - deduct, 2))
+                lines.append(f"Price Check:     Asking {asking} -> Suggested offer: {fair} (battery deduction: {deduct})")
+            except ValueError:
+                pass
+    lines.append(f"Score:           {B}{score}/100{RST}  [{v_col}{verdict}{RST}]")
     if warnings:
         lines.append(f"{R}Warnings:        " + "; ".join(warnings) + RST)
     report = "\n".join(lines) + "\n"
