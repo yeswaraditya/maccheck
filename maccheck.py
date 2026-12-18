@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""maccheck: One-command terminal health & buyability check for refurbished Macs."""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run(cmd: list[str], timeout: int = 10) -> str:
+    try:
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+    except Exception:
+        return ""
+
+
+def check_hardware() -> dict:
+    out = run(["system_profiler", "SPHardwareDataType", "-json"])
+    info = {}
+    try:
+        data = json.loads(out).get("SPHardwareDataType", [{}])[0]
+        info["model"] = data.get("machine_name", "Unknown")
+        info["identifier"] = data.get("machine_model", "Unknown")
+        info["chip"] = data.get("chip_type") or data.get("cpu_type", "Unknown")
+        info["ram"] = data.get("physical_memory", "Unknown")
+        info["activation_lock"] = data.get("activation_lock_status", "Unknown")
+    except Exception:
+        pass
+    return info
+
+
+def check_mdm() -> str:
+    out = run(["profiles", "status", "-type", "enrollment"])
+    if "MDM enrollment: Yes" in out:
+        return "Enrolled (FAIL)"
+    if "MDM enrollment: No" in out:
+        return "None (PASS)"
+    return "Unknown"
+
+
+def check_battery() -> dict:
+    out = run(["system_profiler", "SPPowerDataType", "-json"])
+    bat = {"cycles": None, "health_pct": None, "condition": "Unknown", "charger_watts": None}
+    try:
+        items = json.loads(out).get("SPPowerDataType", [])
+        for item in items:
+            if "sppower_battery_charge_info" in item or "sppower_battery_health_info" in item:
+                hi = item.get("sppower_battery_health_info", {})
+                bat["cycles"] = hi.get("sppower_battery_cycle_count")
+                bat["condition"] = hi.get("sppower_battery_health", "Unknown")
+                cap = hi.get("sppower_battery_health_maximum_capacity", "")
+                m = re.search(r"(\d+)%", str(cap))
+                if m:
+                    bat["health_pct"] = int(m.group(1))
+            if "sppower_ac_charger_watts" in item:
+                bat["charger_watts"] = item.get("sppower_ac_charger_watts")
+    except Exception:
+        pass
+    return bat
+
+
+def check_swap_and_thermal() -> dict:
+    swap_out = run(["sysctl", "vm.swapusage"]).strip()
+    swap_used = "Unknown"
+    m = re.search(r"used\s*=\s*([0-9.]+[MG])", swap_out)
+    if m:
+        swap_used = m.group(1)
+
+    therm_out = run(["pmset", "-g", "thermlog"])
+    thermal = "Normal"
+    if "CPU_Speed_Limit" in therm_out:
+        m2 = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", therm_out)
+        if m2 and int(m2.group(1)) < 100:
+            thermal = f"Throttled ({m2.group(1)}%)"
+    return {"swap_used": swap_used, "thermal": thermal}
+
+
+def check_disk() -> dict:
+    out = run(["diskutil", "info", "/"])
+    smart = "Unknown"
+    for line in out.splitlines():
+        if "SMART Status" in line:
+            smart = line.split(":", 1)[-1].strip()
+
+    # Quick 64 MB sequential write/read test in temp dir
+    write_mb_s = None
+    read_mb_s = None
+    chunk = b"\x00" * (1024 * 1024)
+    fd, path = tempfile.mkstemp(prefix="maccheck_")
+    try:
+        t0 = time.perf_counter()
+        with os.fdopen(fd, "wb") as f:
+            for _ in range(64):
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        t1 = time.perf_counter()
+        write_mb_s = round(64 / max(t1 - t0, 0.001), 1)
+
+        t2 = time.perf_counter()
+        with open(path, "rb") as f:
+            while f.read(1024 * 1024):
+                pass
+        t3 = time.perf_counter()
+        read_mb_s = round(64 / max(t3 - t2, 0.001), 1)
+    except Exception:
+        pass
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+    return {"smart": smart, "write_mb_s": write_mb_s, "read_mb_s": read_mb_s}
+
+
+def check_peripherals() -> dict:
+    out = run(["system_profiler", "SPDisplaysDataType", "SPBluetoothDataType", "SPAudioDataType", "-json"], timeout=15)
+    periph = {"displays": 0, "bluetooth": False, "audio_devices": 0}
+    try:
+        data = json.loads(out)
+        displays = data.get("SPDisplaysDataType", [])
+        for gpu in displays:
+            periph["displays"] += len(gpu.get("spdisplays_ndrvs", []))
+        bt = data.get("SPBluetoothDataType", [])
+        periph["bluetooth"] = len(bt) > 0
+        audio = data.get("SPAudioDataType", [])
+        for item in audio:
+            periph["audio_devices"] += len(item.get("_items", []))
+    except Exception:
+        pass
+    return periph
+
+
+def check_cpu_quick() -> float:
+    t0 = time.perf_counter()
+    data = b"maccheck" * 1024
+    for _ in range(2500):
+        hashlib.sha256(data).digest()
+    return round(time.perf_counter() - t0, 2)
+
+
+def check_security_integrity() -> dict:
+    sip = run(["csrutil", "status"]).strip()
+    fv = run(["fdesetup", "status"]).strip()
+    gk = run(["spctl", "--status"]).strip()
+    return {
+        "sip": "Enabled" if "enabled" in sip.lower() else ("Disabled" if "disabled" in sip.lower() else "Unknown"),
+        "filevault": "On" if "on" in fv.lower() else ("Off" if "off" in fv.lower() else "Unknown"),
+        "gatekeeper": "Enabled" if "enabled" in gk.lower() else ("Disabled" if "disabled" in gk.lower() else "Unknown"),
+    }
+
+
+def estimate_battery_lifespan(bat: dict) -> str:
+    pct = bat.get("health_pct")
+    cycles = bat.get("cycles")
+    if pct is None:
+        return "Unknown"
+    if pct < 80 or (cycles is not None and cycles >= 1000):
+        return "0 days (Service / Replace now)"
+    rem_cycles = max(0, 1000 - (cycles or 0))
+    # Assume ~0.7 cycles/day average usage
+    est_days = int(rem_cycles / 0.7)
+    return f"~{est_days} days (~{rem_cycles} cycles left to 1000)"
+
+
+def recommend_macos(hw: dict) -> str:
+    ram_str = str(hw.get("ram", ""))
+    chip = str(hw.get("chip", ""))
+    m = re.search(r"(\d+)\s*GB", ram_str, re.I)
+    ram_gb = int(m.group(1)) if m else 8
+    if ram_gb <= 8:
+        return "macOS 15 (Sequoia) or 14 (Sonoma) — best for 8 GB RAM (newer versions may cause heavy swap with AI/Electron apps)"
+    if "Apple" in chip and ram_gb >= 16:
+        return "Latest macOS (16+ GB RAM handles modern releases smoothly)"
+    return "macOS 14 (Sonoma) / 15 (Sequoia)"
+
+
+def main() -> int:
+    as_json = "--json" in sys.argv[1:]
+    hw = check_hardware()
+    mdm = check_mdm()
+    bat = check_battery()
+    disk = check_disk()
+    periph = check_peripherals()
+    cpu_s = check_cpu_quick()
+    sec = check_security_integrity()
+    bat_life = estimate_battery_lifespan(bat)
+    rec_os = recommend_macos(hw)
+    sys_load = check_swap_and_thermal()
+
+    score = 100
+    warnings = []
+
+    if "enabled" in str(hw.get("activation_lock", "")).lower():
+        score -= 30
+        warnings.append("Activation Lock is ENABLED")
+    if "Enrolled" in mdm:
+        score -= 30
+        warnings.append("MDM enrollment detected")
+    if bat["health_pct"] is not None and bat["health_pct"] < 80:
+        score -= 15
+        warnings.append(f"Battery health below 80% ({bat['health_pct']}%)")
+    if disk["smart"] not in ("Verified", "Not Supported"):
+        score -= 20
+        warnings.append(f"Disk SMART status: {disk['smart']}")
+    if periph["displays"] == 0:
+        score -= 10
+        warnings.append("No display detected")
+
+    score = max(0, score)
+    verdict = "BUY" if score >= 80 and not warnings else "CAUTION / INSPECT"
+
+    if as_json:
+        print(json.dumps({
+            "hardware": hw,
+            "mdm": mdm,
+            "battery": bat,
+            "disk": disk,
+            "peripherals": periph,
+            "cpu_bench_s": cpu_s,
+            "security": sec,
+            "battery_lifespan": bat_life,
+            "recommended_macos": rec_os,
+            "swap_and_thermal": sys_load,
+            "score": score,
+            "verdict": verdict,
+            "warnings": warnings,
+        }, indent=2))
+        return 0
+
+    print("\n=== maccheck Report ===")
+    print(f"Model:           {hw.get('model')} ({hw.get('identifier')})")
+    print(f"Chip / RAM:      {hw.get('chip')} / {hw.get('ram')}")
+    print(f"Activation Lock: {hw.get('activation_lock')}")
+    print(f"MDM Status:      {mdm}")
+    print(f"Battery:         {bat.get('health_pct')}% ({bat.get('cycles')} cycles, {bat.get('condition')}) -> {bat_life}")
+    print(f"Disk SMART:      {disk.get('smart')} (Write: {disk.get('write_mb_s')} MB/s, Read: {disk.get('read_mb_s')} MB/s)")
+    print(f"Peripherals:     Displays: {periph.get('displays')} | Bluetooth: {periph.get('bluetooth')} | Audio: {periph.get('audio_devices')}")
+    print(f"Security:        SIP: {sec.get('sip')} | FileVault: {sec.get('filevault')} | Gatekeeper: {sec.get('gatekeeper')}")
+    print(f"Charger / Load:  Charger: {bat.get('charger_watts') or 'Not plugged in'} | Swap Used: {sys_load.get('swap_used')} | Thermal: {sys_load.get('thermal')}")
+    print(f"CPU Quick Bench: {cpu_s}s")
+    print(f"Recommended OS:  {rec_os}")
+    print(f"Score:           {score}/100  [{verdict}]")
+    if warnings:
+        print("Warnings:        " + "; ".join(warnings))
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
