@@ -34,6 +34,24 @@ class CliTests(unittest.TestCase):
         result, output = self.run_main(["--version"])
         self.assertEqual(result, 0)
         self.assertEqual(output.strip(), f"maccheck {maccheck.VERSION}")
+        self.assertEqual(maccheck.VERSION, "0.4.0")
+
+    def test_manual(self):
+        result, output = self.run_main(["--manual"])
+        self.assertEqual(result, 0)
+        self.assertIn("User Manual", output)
+        self.assertIn("--update", output)
+
+    def test_update_dispatches_to_self_update(self):
+        with mock.patch.object(maccheck, "self_update", return_value=0) as update:
+            result, _ = self.run_main(["--update"])
+        self.assertEqual(result, 0)
+        update.assert_called_once_with()
+
+        with mock.patch.object(maccheck, "self_update", return_value=0) as update:
+            result, _ = self.run_main(["update"])
+        self.assertEqual(result, 0)
+        update.assert_called_once_with()
 
     def test_json_output_has_expected_top_level_structure(self):
         with (
@@ -86,6 +104,64 @@ class HelperTests(unittest.TestCase):
         self.assertIn("best for 8 GB RAM", low_ram)
         self.assertIn("Latest macOS", apple_high_ram)
         self.assertIn("macOS 14 (Sonoma) / 15 (Sequoia)", intel_high_ram)
+
+
+class SelfUpdateTests(unittest.TestCase):
+    def run_self_update(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = maccheck.self_update()
+        return result, output.getvalue()
+
+    def test_self_update_requires_shutil(self):
+        self.assertTrue(hasattr(maccheck, "shutil"))
+        self.assertTrue(callable(maccheck.shutil.which))
+
+    def test_self_update_without_homebrew_returns_error(self):
+        with mock.patch.object(maccheck.shutil, "which", return_value=None) as which:
+            result, output = self.run_self_update()
+        which.assert_called_once_with("brew")
+        self.assertEqual(result, 1)
+        self.assertIn("Homebrew not found", output)
+
+    def test_self_update_runs_brew_update_and_upgrade(self):
+        completed = mock.Mock(returncode=0)
+        with (
+            mock.patch.object(maccheck.shutil, "which", return_value="/opt/homebrew/bin/brew"),
+            mock.patch.object(maccheck.subprocess, "run", return_value=completed) as run,
+        ):
+            result, output = self.run_self_update()
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["brew", "update"],
+                ["brew", "upgrade", "yeswaraditya/maccheck/maccheck"],
+            ],
+        )
+        self.assertIn("maccheck update complete.", output)
+
+    def test_self_update_stops_when_brew_update_fails(self):
+        failed = mock.Mock(returncode=2)
+        with (
+            mock.patch.object(maccheck.shutil, "which", return_value="/opt/homebrew/bin/brew"),
+            mock.patch.object(maccheck.subprocess, "run", return_value=failed) as run,
+        ):
+            result, output = self.run_self_update()
+        self.assertEqual(result, 2)
+        run.assert_called_once_with(["brew", "update"], check=False)
+        self.assertIn("Failed to run 'brew update'.", output)
+
+    def test_self_update_reports_upgrade_failure(self):
+        update_ok = mock.Mock(returncode=0)
+        upgrade_failed = mock.Mock(returncode=1)
+        with (
+            mock.patch.object(maccheck.shutil, "which", return_value="/opt/homebrew/bin/brew"),
+            mock.patch.object(maccheck.subprocess, "run", side_effect=[update_ok, upgrade_failed]),
+        ):
+            result, output = self.run_self_update()
+        self.assertEqual(result, 1)
+        self.assertIn("Failed to upgrade maccheck via Homebrew.", output)
 
 
 if __name__ == "__main__":

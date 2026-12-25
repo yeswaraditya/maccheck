@@ -12,4 +12,4 @@ A lightweight, one-command macOS CLI tool (distributed via Homebrew) that inspec
 
 ## Files
 - `maccheck.py` — Executable Python 3 CLI (uses only macOS built-in tools + stdlib, zero external dependencies).
-- `Formula/maccheck.rb` — Homebrew formula template.
+- Homebrew formula lives in the tap at [yeswaraditya/homebrew-maccheck](https://github.com/yeswaraditya/homebrew-maccheck).

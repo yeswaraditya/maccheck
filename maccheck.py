@@ -5,13 +5,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 def run(cmd: list[str], timeout: int = 10) -> str:
@@ -239,9 +240,11 @@ def self_update() -> int:
         print("Failed to run 'brew update'.")
         return res.returncode
     res = subprocess.run(["brew", "upgrade", "yeswaraditya/maccheck/maccheck"], check=False)
-    if res.returncode == 0:
-        print("maccheck is up to date.")
-    return res.returncode
+    if res.returncode != 0:
+        print("Failed to upgrade maccheck via Homebrew.")
+        return res.returncode
+    print("maccheck update complete.")
+    return 0
 
 
 def print_manual() -> None:
